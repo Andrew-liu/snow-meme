@@ -8,9 +8,9 @@
 
 ```json
 [
-  {"name":"收到", "text":"收到！", "keyword":"收到", "scene":"确认消息", "motion":"the same character gives a clear thumbs-up, returns to neutral for a seamless loop"},
-  {"name":"笑死", "text":"笑不活了", "keyword":"开心", "scene":"回应笑话", "motion":"the same character laughs with shoulders moving, then settles back to the first pose"},
-  {"name":"困了", "text":"我先睡了", "keyword":"晚安", "scene":"结束聊天", "motion":"the same character yawns, closes eyes, and returns to a sleepy neutral pose"}
+  {"name":"收到", "text":"收到！", "keyword":"收到", "scene":"确认消息", "motion":"the same character raises a clear thumbs-up and holds it"},
+  {"name":"笑死", "text":"笑不活了", "keyword":"开心", "scene":"回应笑话", "motion":"the same character laughs with shoulders moving and finishes with a broad grin"},
+  {"name":"困了", "text":"我先睡了", "keyword":"晚安", "scene":"结束聊天", "motion":"the same character yawns and finishes with eyes closed"}
 ]
 ```
 
@@ -21,6 +21,15 @@
 ```
 
 会保存无 EXIF 的 RGBA `reference.png` 和 `plan.json`。目标目录必须为空。默认 `dense_frames` / `2x4`，也可选择 `--source-mode keyposes` / `2x2`。提供商已开放带参考图直出 GIF，或已有按参考图生成的无字动图可导入时，初始化加 `--source-mode native_gif`。
+
+| 播放设置 | 默认值 | 用法 |
+| --- | --- | --- |
+| `--play-count` | `1` | 总播放遍数。`2` 表示播两遍，`0` 表示无限循环。 |
+| `--min-duration-ms` | `2400` | 每遍的最短毫秒数。原本更长的动作保留原速。`0` 表示使用素材或动作模板本身的节奏。 |
+
+已有计划可直接改顶层的 `play_count` 和 `min_duration_ms`。旧计划缺少这两个字段时使用默认值。已登记素材可以复用，修改后重新 `build --preview` 检查节奏，再确认整套。导出清单中 `gif_total_duration_ms` 记录实际每遍时长，`gif_play_count` 记录总播放遍数。
+
+新计划把有限次播放的动作设计成停在结果姿势（`ending_pose` 为 `result`）。初始化选择无限循环时会设计首尾衔接的姿势。播放遍数可在之后单独调整。已有帧图或原生 GIF 带回程时，逐帧查看，在计划顶层填入例如 `"end_frames": {"11": 5}`，再次构建即可。这里的 11 是表情编号，5 是最后保留的帧，均从 1 开始计数。关键姿势模式按本地渲染帧计数。旧计划沿用原分镜，可用同一设置修剪。
 
 ## 2. 生图与导入
 

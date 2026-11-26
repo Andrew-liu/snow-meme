@@ -11,13 +11,15 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageSequence
 
+
+DEFAULT_MIN_DURATION_MS = 2400
 
 WECHAT_SPEC = {
     "main": {"size": (240, 240), "max_bytes": 500_000, "target_bytes": 480_000, "format": "GIF"},
@@ -260,6 +262,28 @@ COMMON_ENTRIES = [
     MemeEntry("小丑打扮", "", "小丑", "自嘲或尴尬时", "wear a small red clown nose, bright ruffled collar and tiny clown hat while retaining the reference character's face and hair. Adjust the nose and give a sheepish grin"),
     MemeEntry("闪身步", "", "闪避", "开玩笑地躲开", "plant one foot and make a quick lateral sidestep with a lean, briefly hold the dodge pose, then step back. Keep both feet in frame"),
 ]
+
+
+# The older common-pack directions include a recovery beat for seamless repeats.
+RESULT_ACTIONS = {
+    "忠诚": "raise one hand into a crisp salute and hold it proudly",
+    "收到": "give a quick friendly salute and keep the hand raised with a smile",
+    "谢谢你": "smile and bow respectfully, finishing with the head inclined",
+    "笑死我了": "break into open-mouthed laughter, eyes squeezed shut and shoulders bouncing",
+    "已躺平": "flop backward into a horizontal pose and stay lying down",
+    "谢谢老板": "press both palms together and finish in a deep enthusiastic bow",
+    "我已急哭": "eyes fill with tears, then sob with trembling shoulders and streaming tears",
+    "你能成大事": "raise a clear thumbs-up and keep it raised with a confident smile",
+    "摇屁股": "sway the hips left and right, finishing with a playful lean to one side",
+    "懵逼": "widen the eyes and finish with the head tilted in confusion",
+    "这是好事啊": "break into a bright grin, raise a cheerful thumbs-up and keep the thumb raised",
+    "靓仔语塞": "start to speak, stop, then look sideways and hold the speechless stare",
+    "挠头疑惑": "raise one eyebrow and scratch the side of the head twice, leaving the hand there",
+    "激烈鼓掌": "clap rapidly at chest height and finish with palms together and an excited grin",
+    "闪身步": "make a quick lateral sidestep and hold the dodge pose with both feet in frame",
+}
+
+RESULT_ENTRIES = {entry: replace(entry, motion=RESULT_ACTIONS.get(entry.name, entry.motion)) for entry in COMMON_ENTRIES}
 
 
 PERSONA_ENTRIES = {
@@ -543,7 +567,7 @@ def alignment_mode_for_profile(motion_profile: str) -> str:
 
 
 def motion_template_for_entry(entry: MemeEntry) -> str:
-    if entry in COMMON_ENTRIES:
+    if entry in COMMON_ENTRIES or entry in RESULT_ENTRIES.values():
         return "gesture_loop"
     return _classify(_entry_text(entry), MOTION_TEMPLATE_RULES, "steady_breath")
 
@@ -721,20 +745,14 @@ def eased_frame_durations(poses: list[int], total_ms: int, grid: int = 10, min_m
 
 
 def dense_frame_durations(frame_count: int, base_ms: int = 90, rest_extra_ms: int = 80) -> list[int]:
-    """Per-frame GIF timing for dense REAL frames: near-uniform ~11fps with a short breath on
-    the neutral first cell.
-
-    Unlike keyposes - which are re-rendered from a few keyposes and therefore need pose-hold
-    weighting (see eased_frame_durations) - dense frames already encode the motion easing in the
-    drawing itself, so uniform playback faithfully reproduces the arc. The only tweak is a small
-    extra hold on cell 0 (the exposure-sheet prompt draws it as the neutral rest) to give the loop
-    a beat. Durations sit on the 10ms GIF centisecond grid.
-    """
+    """Give the starting pose, mid-action accent and settling pose time to read."""
     if frame_count <= 0:
         return []
     base = max(10, round(base_ms / 10) * 10)
     durations = [base] * frame_count
     durations[0] += max(0, round(rest_extra_ms / 10) * 10)
+    durations[frame_count // 2] += 2 * base
+    durations[-1] += base
     return durations
 
 
@@ -2670,6 +2688,7 @@ def render_keypose_motion(
     frame_count: int = DEFAULT_RENDER_FRAME_COUNT,
     motion_profile: str = "standard",
     caption_reserved_height: int = CAPTION_RESERVED_HEIGHT,
+    hold_result: bool = False,
 ) -> tuple[list[Image.Image], dict[str, object]]:
     if motion_template not in MOTION_TEMPLATE_IDS:
         motion_template = "steady_breath"
@@ -2683,12 +2702,21 @@ def render_keypose_motion(
         anchor_align=True,
     )
     timeline = timeline_for_template(motion_template, frame_count)
+    if hold_result:
+        # Play the four source poses in reading order. Give the completed pose a stable hold.
+        for index, step in enumerate(timeline):
+            step["pose"] = 1 + min(3, index * 4 // len(timeline))
+            if step["pose"] == 4:
+                step.update(dx=0, dy=0, rotation=0, scale=1.0, effect="")
+        delays = eased_frame_durations([int(step["pose"]) for step in timeline], sum(int(s["duration_ms"]) for s in timeline))
+        for step, delay in zip(timeline, delays):
+            step["duration_ms"] = delay
     pose_indices = [max(1, min(len(normalized_keyposes), int(step.get("pose", 1)))) - 1 for step in timeline]
     transition_frames: list[int] = []
     rendered: list[Image.Image] = []
     for index, step in enumerate(timeline):
         pose_index = pose_indices[index]
-        previous_pose = pose_indices[index - 1]
+        previous_pose = pose_index if hold_result and index == 0 else pose_indices[index - 1]
         transformed = _transform_canvas_sprite(normalized_keyposes[pose_index], step)
         if previous_pose != pose_index:
             # Chunk 3a: dissolve the hard cut - blend the outgoing pose into the incoming one
@@ -2771,6 +2799,7 @@ def _head_shape_report(
     caption_reserved_height: int,
     motion_profile: str,
     exclude_frames: set[int] | None = None,
+    cyclic: bool = True,
 ) -> dict[str, object]:
     exclude_frames = exclude_frames or set()
     proxies = [_head_proxy_for_frame(frame, caption_reserved_height) for frame in frames]
@@ -2780,7 +2809,7 @@ def _head_shape_report(
 
     shape_scores: list[float] = []
     center_steps: list[float] = []
-    for index in range(len(proxies)):
+    for index in range(len(proxies) if cyclic else len(proxies) - 1):
         next_index = (index + 1) % len(proxies)
         # Deliberate crossfade/in-between frames are blended ghosts of two poses, not real
         # poses - skip any pair touching one so head stability is judged pose-to-pose.
@@ -2899,10 +2928,12 @@ def _bbox_has_visible_alpha(
     return visible >= max(32, int(component_area * 0.28))
 
 
-def _transient_component_frames(frames: list[Image.Image], caption_reserved_height: int = CAPTION_RESERVED_HEIGHT) -> list[int]:
+def _transient_component_frames(frames: list[Image.Image], caption_reserved_height: int = CAPTION_RESERVED_HEIGHT, cyclic: bool = True) -> list[int]:
     per_frame = [_prop_components_for_frame(frame, caption_reserved_height) for frame in frames]
     transient_frames: list[int] = []
     for index, components in enumerate(per_frame):
+        if not cyclic and index in (0, len(frames) - 1):
+            continue
         previous_components = per_frame[index - 1]
         next_components = per_frame[(index + 1) % len(per_frame)]
         for component in components:
@@ -2931,14 +2962,14 @@ def _nearest_prop(left: dict[str, object], candidates: list[dict[str, object]]) 
     return nearest, nearest_distance
 
 
-def _prop_motion_report(frames: list[Image.Image], caption_reserved_height: int = CAPTION_RESERVED_HEIGHT) -> dict[str, object]:
+def _prop_motion_report(frames: list[Image.Image], caption_reserved_height: int = CAPTION_RESERVED_HEIGHT, cyclic: bool = True) -> dict[str, object]:
     per_frame = [_prop_components_for_frame(frame, caption_reserved_height) for frame in frames]
-    transient_frames = _transient_component_frames(frames, caption_reserved_height)
+    transient_frames = _transient_component_frames(frames, caption_reserved_height, cyclic)
     lifecycle_errors = [f"one-frame prop at frame {frame}" for frame in transient_frames]
     max_position_jump = 0.0
     max_area_jump = 0.0
 
-    for index, components in enumerate(per_frame):
+    for index, components in enumerate(per_frame if cyclic else per_frame[:-1]):
         next_components = per_frame[(index + 1) % len(per_frame)]
         for component in components:
             nearest, distance = _nearest_prop(component, next_components)
@@ -2972,6 +3003,7 @@ def continuity_qc(
     strict: bool = True,
     caption_reserved_height: int = CAPTION_RESERVED_HEIGHT,
     transition_frames: set[int] | None = None,
+    cyclic: bool = True,
 ) -> dict[str, object]:
     parse_quality_mode(quality_mode)
     motion_profile = parse_motion_profile(motion_profile)
@@ -3013,7 +3045,7 @@ def continuity_qc(
     loop_delta = deltas[-1]
     center_steps: list[float] = []
     area_jumps: list[float] = []
-    for index in range(len(frames)):
+    for index in range(len(frames) if cyclic else len(frames) - 1):
         next_index = (index + 1) % len(frames)
         if centers[index] and centers[next_index]:
             center_steps.append(math.hypot(centers[next_index][0] - centers[index][0], centers[next_index][1] - centers[index][1]))
@@ -3024,13 +3056,15 @@ def continuity_qc(
     median_components = _median([float(count) for count in component_counts])
     count_spike_frames: list[int] = []
     for index, count in enumerate(component_counts):
+        if not cyclic and index in (0, len(frames) - 1):
+            continue
         previous_count = component_counts[index - 1]
         next_count = component_counts[(index + 1) % len(component_counts)]
         if count >= median_components + 4 and previous_count <= median_components + 1 and next_count <= median_components + 1:
             count_spike_frames.append(index + 1)
-    prop_report = _prop_motion_report(frames, caption_reserved_height)
+    prop_report = _prop_motion_report(frames, caption_reserved_height, cyclic)
     one_frame_effects = sorted(set(count_spike_frames + list(prop_report["transient_component_frames"])))
-    head_report = _head_shape_report(frames, caption_reserved_height, motion_profile, exclude_frames=transition_frames)
+    head_report = _head_shape_report(frames, caption_reserved_height, motion_profile, exclude_frames=transition_frames, cyclic=cyclic)
 
     max_rgb_step = max(rgb_steps) if rgb_steps else 0.0
     max_alpha_step = max(alpha_steps) if alpha_steps else 0.0
@@ -3061,7 +3095,7 @@ def continuity_qc(
         errors.append(f"area jump is too high: {max_area_jump:.3f}")
     if max_center_step > max_center_step_limit:
         errors.append(f"frame center step is too high: {max_center_step:.2f}px")
-    if loop_closure_score > float(limits["max_loop_closure"]):
+    if cyclic and loop_closure_score > float(limits["max_loop_closure"]):
         errors.append(f"loop closure jump is too high: {loop_closure_score:.3f}")
     if motion_energy_score < float(limits["min_motion_energy"]):
         errors.append(f"motion energy is too low: {motion_energy_score:.3f}")
@@ -3223,6 +3257,29 @@ def gif_attempt_frame_counts(frame_count: int) -> list[int]:
     return attempts
 
 
+def validate_playback(play_count: int, min_duration_ms: int) -> None:
+    if type(play_count) is not int or not 0 <= play_count <= 65536:
+        raise ValueError("play_count must be an integer from 0 (forever) to 65536.")
+    if type(min_duration_ms) is not int or not 0 <= min_duration_ms <= 655350:
+        raise ValueError("min_duration_ms must be an integer from 0 to 655350.")
+
+
+def stretch_frame_durations(durations: list[int], minimum_ms: int) -> list[int]:
+    """Stretch short actions proportionally, rounding cumulative times to GIF ticks."""
+    total = sum(durations)
+    if total >= minimum_ms:
+        return durations
+    target_ticks = (minimum_ms + 9) // 10
+    elapsed = previous_tick = 0
+    stretched = []
+    for delay in durations:
+        elapsed += delay
+        tick = round(elapsed * target_ticks / total)
+        stretched.append((tick - previous_tick) * 10)
+        previous_tick = tick
+    return stretched
+
+
 def save_gif_under_limit(
     frames: list[Image.Image],
     path: Path,
@@ -3230,30 +3287,33 @@ def save_gif_under_limit(
     durations: list[int] | None = None,
     *,
     allow_frame_drop: bool = True,
+    play_count: int = 1,
+    min_duration_ms: int = 0,
 ) -> int:
     if not frames:
         raise ValueError(f"Cannot save {path.name}: no frames were provided.")
-    use_per_frame = isinstance(durations, list) and len(durations) == len(frames)
+    validate_playback(play_count, min_duration_ms)
+    if durations is None or len(durations) != len(frames):
+        durations = [gif_duration_for_frame_count(len(frames))] * len(frames)
+    # GIF stores whole centiseconds. Quantize before checking the duration floor.
+    delays = stretch_frame_durations([max(10, ms // 10 * 10) for ms in durations], min_duration_ms)
     frame_counts = gif_attempt_frame_counts(len(frames)) if allow_frame_drop else [len(frames)]
-    attempts = [
-        {
-            "frames": frames[:attempt_count],
-            "duration": (
-                durations[:attempt_count] if use_per_frame else gif_duration_for_frame_count(attempt_count)
-            ),
-            "colors": gif_colors_for_frame_count(attempt_count),
-        }
-        for attempt_count in frame_counts
-    ]
+    loop_options = {} if play_count == 1 else {"loop": max(0, play_count - 1)}
     last_size = 0
-    for attempt in attempts:
-        palette_frames = [quantize_gif_frame_with_transparency(frame, attempt["colors"]) for frame in attempt["frames"]]
+    for count in frame_counts:
+        indices = list(range(len(frames))) if count == len(frames) else [
+            round(i * (len(frames) - 1) / (count - 1)) for i in range(count)
+        ]
+        ends = indices[1:] + [len(frames)]
+        timing = [sum(delays[start:end]) for start, end in zip(indices, ends)]
+        colors = gif_colors_for_frame_count(count)
+        palette_frames = [quantize_gif_frame_with_transparency(frames[i], colors) for i in indices]
         palette_frames[0].save(
             path,
             save_all=True,
             append_images=palette_frames[1:],
-            duration=attempt["duration"],
-            loop=0,
+            duration=timing,
+            **loop_options,
             optimize=True,
             disposal=2,
             transparency=0,
@@ -3267,9 +3327,11 @@ def save_gif_under_limit(
 
 def gif_output_info(path: Path) -> dict[str, int]:
     with Image.open(path) as gif:
+        repeats = gif.info.get("loop")
         first_ms = int(gif.info.get("duration", 0) or 0)
         total_ms = sum(int(frame.info.get("duration", 0) or 0) for frame in ImageSequence.Iterator(gif))
         return {
+            "gif_play_count": 1 if repeats is None else (repeats + 1 if repeats else 0),
             "gif_frame_count": int(getattr(gif, "n_frames", 1)),
             # First-frame delay (kept for back-compat); with variable timing the loop length
             # lives in gif_total_duration_ms.
@@ -3398,7 +3460,12 @@ def build_pack(
     allow_qc_warnings: bool = False,
     strict_continuity_qc: bool = True,
     allow_source_reuse: bool = False,
+    play_count: int = 1,
+    min_duration_ms: int = DEFAULT_MIN_DURATION_MS,
+    hold_result: bool = False,
+    end_frames: dict[str, int] | None = None,
 ) -> dict:
+    validate_playback(play_count, min_duration_ms)
     quality_mode = parse_quality_mode(quality_mode)
     source_mode = parse_source_mode(source_mode)
     keypose_layout = parse_keypose_layout(keypose_layout)
@@ -3447,6 +3514,11 @@ def build_pack(
             source_mode=source_mode,
         )
         raw_frames, animation_source, detected_layout = load_source_frames(image_path, read_layout)
+        end_frame = (end_frames or {}).get(str(index))
+        available = render_frame_count if source_mode == "keyposes" else len(raw_frames)
+        if end_frame is not None and not 2 <= end_frame <= available:
+            raise ValueError(f"{image_path.name}: end frame must be between 2 and {available}.")
+        cyclic = not hold_result and end_frame is None
         raw = raw_frames[0]
         if source_mode == "dense_frames":
             # The dense sheet sits on a flat #FF00FF chroma background; key it out of the first
@@ -3476,7 +3548,9 @@ def build_pack(
                 frame_count=render_frame_count,
                 motion_profile=motion_profile,
                 caption_reserved_height=caption_reserved_height,
+                hold_result=hold_result,
             )
+            normalized_frames = normalized_frames[:end_frame]
             animation_source = "keyposes"
             continuity_report = continuity_qc(
                 normalized_frames,
@@ -3486,6 +3560,7 @@ def build_pack(
                 strict=strict_continuity_qc,
                 caption_reserved_height=caption_reserved_height,
                 transition_frames=set(normalization_meta.get("transition_frames", [])),
+                cyclic=cyclic,
             )
             if continuity_report["status"] == "fail" and strict_continuity_qc:
                 errors = "; ".join(str(error) for error in continuity_report["errors"])
@@ -3500,12 +3575,14 @@ def build_pack(
                 caption_reserved_height=caption_reserved_height,
                 alignment_mode=alignment_mode,
             )
+            normalized_frames = normalized_frames[:end_frame]
             continuity_report = continuity_qc(
                 normalized_frames,
                 quality_mode,
                 motion_profile,
                 motion_template,
                 strict=strict_continuity_qc,
+                cyclic=cyclic,
                 caption_reserved_height=caption_reserved_height,
             )
             if continuity_report["status"] == "fail" and strict_continuity_qc:
@@ -3531,12 +3608,14 @@ def build_pack(
                     f"blank after background removal; regenerate the sheet."
                 )
             animation_source = "dense_frames"
+            normalized_frames = normalized_frames[:end_frame]
             continuity_report = continuity_qc(
                 normalized_frames,
                 quality_mode,
                 motion_profile,
                 motion_template,
                 strict=strict_continuity_qc,
+                cyclic=cyclic,
                 caption_reserved_height=caption_reserved_height,
             )
             if continuity_report["status"] == "fail" and strict_continuity_qc:
@@ -3558,12 +3637,17 @@ def build_pack(
         named_gif = named_dir / f"{named_slug}.gif"
         numbered_gif = main_dir / f"{index:02d}.gif"
         timeline_steps = normalization_meta.get("timeline") if source_mode == "keyposes" else None
+        if timeline_steps and end_frame is not None:
+            timeline_steps = timeline_steps[:end_frame]
         if source_layout == "gif":
             with Image.open(image_path) as gif:
                 frame_durations = [max(20, int(frame.info.get("duration") or 100))
-                                   for frame in ImageSequence.Iterator(gif)]
+                                   for frame in ImageSequence.Iterator(gif)][:end_frame]
         elif source_mode == "dense_frames":
             frame_durations = dense_frame_durations(len(frames))
+            if not cyclic:
+                peak = len(frames) // 2
+                frame_durations[peak], frame_durations[-1] = frame_durations[-1], frame_durations[peak]
         elif (
             timeline_steps
             and len(timeline_steps) == len(frames)
@@ -3575,6 +3659,7 @@ def build_pack(
         gif_size = save_gif_under_limit(
             frames, numbered_gif, WECHAT_SPEC["main"]["max_bytes"], durations=frame_durations,
             allow_frame_drop=source_layout != "gif",
+            play_count=play_count, min_duration_ms=min_duration_ms,
         )
         gif_info = gif_output_info(numbered_gif)
         if source_layout == "gif" and gif_info["gif_frame_count"] < 2:
@@ -3716,6 +3801,7 @@ def build_pack(
                 "gif_frame_count",
                 "gif_duration_ms",
                 "gif_total_duration_ms",
+                "gif_play_count",
                 "thumb_bytes",
                 "qc_status",
                 "qc_warnings",

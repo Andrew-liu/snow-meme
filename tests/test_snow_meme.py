@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
-from PIL import Image, ImageDraw, ImageSequence
+from PIL import Image, ImageChops, ImageDraw, ImageSequence, ImageStat
 
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL / "scripts"))
@@ -103,6 +103,8 @@ def test_init_snapshots_reference_and_prompts_without_calls(pack):
     assert plan["layout"] == "2x4"
     assert plan["source_mode"] == "dense_frames"
     assert len(plan["items"]) == len(plan["image_prompts"]) == 16
+    assert plan["ending_pose"] == "result"
+    assert "keep the thumb raised" in plan["items"][10]["motion"]
     assert "#FF00FF" in plan["image_prompts"][0]
     assert "2x4" in plan["image_prompts"][0] or "2-row" in plan["image_prompts"][0]
     assert (root / "reference.png").is_file()
@@ -312,14 +314,47 @@ def test_dense_preview_is_real_animation_and_approval_is_bound(pack):
     with Image.open(output / "wechat-submit/main/01.gif") as gif:
         assert gif.size == (240, 240)
         assert gif.n_frames > 1
-        assert gif.info["loop"] == 0
-        assert sum(frame.info["duration"] for frame in ImageSequence.Iterator(gif)) > 0
+        assert "loop" not in gif.info
+        delays = [frame.info["duration"] for frame in ImageSequence.Iterator(gif)]
+        assert sum(delays) == 2400
+        assert delays[-1] > delays[0] > delays[1]
     assert snow.approve(argparse.Namespace(plan=path))["approved"]
     assert snow.status(argparse.Namespace(plan=path))["preview_approved"]
     plan = snow.read_json(path)
     plan["name"] = "new plan name"
     snow.write_json(path, plan)
     assert not snow.status(argparse.Namespace(plan=path))["preview_approved"]
+
+
+def test_legacy_plan_retimes_accepted_sources_and_requires_fresh_preview(pack):
+    root, path = pack
+    import_sheets(root, path)
+    plan = snow.read_json(path)
+    del plan["play_count"], plan["min_duration_ms"], plan["ending_pose"]
+    snow.write_json(path, plan)
+    args = argparse.Namespace(plan=path, preview=True, relaxed_preview=False)
+    original = snow.build(args)
+    first = snow.read_json(Path(original["output"]) / "manifest.json")["items"][0]
+    assert (first["gif_play_count"], first["gif_total_duration_ms"]) == (1, 2400)
+    plan.update(play_count=2, min_duration_ms=3500, end_frames={"1": 5})
+    snow.write_json(path, plan)
+    with pytest.raises(ValueError, match="rebuild"):
+        snow.approve(argparse.Namespace(plan=path))
+    revised = snow.build(args)
+    folder = Path(revised["output"])
+    item = snow.read_json(folder / "manifest.json")["items"][0]
+    with Image.open(folder / item["named_gif"]) as gif:
+        assert gif.n_frames == 5
+        assert gif.info["loop"] == 1
+        assert sum(frame.info["duration"] for frame in ImageSequence.Iterator(gif)) == 3500
+        gif.seek(4)
+        last = gif.convert("RGB")
+        with Image.open(Path(original["output"]) / first["named_gif"]) as prior:
+            prior.seek(4)
+            target_error = ImageStat.Stat(ImageChops.difference(last, prior.convert("RGB"))).mean
+            prior.seek(7)
+            reset_error = ImageStat.Stat(ImageChops.difference(last, prior.convert("RGB"))).mean
+            assert sum(target_error) < sum(reset_error)
 
 
 def test_draft_cannot_approve_and_builds_never_overwrite(pack):
@@ -391,8 +426,11 @@ def test_full_16_pack_exports_wechat_assets(tmp_path, source_mode):
             assert item["animation_source"] == "animated_gif"
             assert item["gif_frame_count"] == len(GIF_DELAYS)
             with Image.open(output / item["named_gif"]) as gif:
-                assert gif.info["loop"] == 0
-                assert [frame.info["duration"] for frame in ImageSequence.Iterator(gif)] == GIF_DELAYS
+                assert "loop" not in gif.info
+                delays = [frame.info["duration"] for frame in ImageSequence.Iterator(gif)]
+                assert sum(delays) == 2400
+                for delay, original in zip(delays, GIF_DELAYS):
+                    assert abs(delay - original * 2400 / sum(GIF_DELAYS)) <= 10
     with pytest.raises(ValueError, match="separately"):
         snow.generate(generation_args(path, all=True, force=True, allow_paid=True))
 

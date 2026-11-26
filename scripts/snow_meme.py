@@ -65,11 +65,21 @@ def load_plan(path: Path) -> tuple[Path, dict]:
     plan = read_json(path)
     if plan.get("schema_version") != VERSION:
         raise ValueError("Unsupported snow-meme plan version.")
+    engine.validate_playback(plan.setdefault("play_count", 1),
+                             plan.setdefault("min_duration_ms", engine.DEFAULT_MIN_DURATION_MS))
+    if plan.get("ending_pose", "loop") not in ("result", "loop"):
+        raise ValueError("ending_pose must be result or loop.")
     if plan["mode"] not in {"wechat", "self_use"}:
         raise ValueError("Pack mode must be wechat or self_use.")
     engine.validate_pack_size(plan["count"], plan["mode"])
     if plan["count"] < PREVIEW_COUNT or len(plan["items"]) != plan["count"]:
         raise ValueError("A pack needs at least 3 items; count must equal the item count.")
+    ends = plan.get("end_frames", {})
+    if not isinstance(ends, dict) or any(
+        key not in {str(i) for i in range(1, plan["count"] + 1)} or type(frame) is not int or frame < 2
+        for key, frame in ends.items()
+    ):
+        raise ValueError("end_frames maps sticker numbers to their last included frame (at least 2).")
     expected = SOURCE_LAYOUTS.get(plan["source_mode"])
     if expected is None:
         raise ValueError(f"Unsupported source mode: {plan['source_mode']}.")
@@ -125,7 +135,8 @@ def source_fingerprint(root: Path, plan: dict, count: int) -> str:
         if record is None:
             raise ValueError(f"Sticker {index} is missing or stale; generate/accept it again.")
         sources.append({"index": index, "signature": record["signature"], "sha256": record["sha256"]})
-    return digest(sources)
+    playback = {key: plan[key] for key in ("play_count", "min_duration_ms", "ending_pose", "end_frames") if key in plan}
+    return digest({"sources": sources, **playback})
 
 
 def require_approval(root: Path, plan: dict) -> None:
@@ -138,6 +149,7 @@ def require_approval(root: Path, plan: dict) -> None:
 
 
 def initialize(args: argparse.Namespace) -> dict:
+    engine.validate_playback(args.play_count, args.min_duration_ms)
     output = args.output.resolve()
     reference = args.reference.resolve()
     with Image.open(reference) as image:
@@ -170,7 +182,25 @@ def initialize(args: argparse.Namespace) -> dict:
         raise ValueError("Each sticker needs a unique name.")
     layout = SOURCE_LAYOUTS[args.source_mode]
     subject = args.subject
-    if layout == "gif":
+    hold_result = args.play_count != 0
+    if hold_result:
+        format_rules = {
+            "dense_frames": "Draw a 2x4 grid of 8 consecutive frames, read row by row. Use the first cells for anticipation, the middle cells for the gesture and the last two for settling into its completed pose.",
+            "keyposes": "Draw a 2x2 grid of four key poses, read row by row: starting pose, anticipation, arriving at the gesture, then its held result.",
+            "native_gif": "Make one animated GIF moving forward into the finished gesture. Hold the final expression visibly.",
+        }
+        entries = [engine.RESULT_ENTRIES.get(entry, entry) for entry in entries]
+        prompts = []
+        for entry in entries:
+            prompts.append(
+                f"Use the attached reference character. Identity: {subject}. Style: {engine.style_prompt(args.style)}. "
+                f"Sticker: {entry.name}. Chat context: {entry.scene}. Action: {entry.motion}. "
+                f"{format_rules[args.source_mode]} Finish on the expressive result pose, distinct from the opening. "
+                "Keep the final gesture in place. Keep each movement continuous, with a fixed camera, scale, "
+                "identity, outfit and props. Keep the entire subject inside each frame with clear margins. "
+                "Use a solid #FF00FF background and keep that color out of the foreground. No text, grid lines, borders or watermark."
+            )
+    elif layout == "gif":
         prompts = [
             "Animate the character in the attached reference image as one looping chat sticker. "
             f"Preserve their identity, facial features, silhouette, colors, and accessories. Character notes: {subject}. "
@@ -192,6 +222,8 @@ def initialize(args: argparse.Namespace) -> dict:
         "schema_version": VERSION, "name": args.name, "reference": "reference.png",
         "subject": subject, "persona": args.persona, "style": args.style,
         "count": count, "mode": mode, "source_mode": args.source_mode,
+        "play_count": args.play_count, "min_duration_ms": args.min_duration_ms,
+        "ending_pose": "result" if hold_result else "loop",
         "layout": layout, "items": [asdict(entry) for entry in entries], "image_prompts": prompts,
     }
     output.mkdir(parents=True, exist_ok=True)
@@ -331,6 +363,8 @@ def build(args: argparse.Namespace) -> dict:
                 quality_mode="preview" if args.relaxed_preview else "submission",
                 strict_qc=not args.relaxed_preview, strict_continuity_qc=not args.relaxed_preview,
                 allow_qc_warnings=args.relaxed_preview,
+                play_count=plan["play_count"], min_duration_ms=plan["min_duration_ms"],
+                hold_result=plan.get("ending_pose") == "result", end_frames=plan.get("end_frames"),
             )
         manifest = read_json(destination / "manifest.json")
         for item in manifest["items"]:
@@ -407,6 +441,9 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--source-mode", choices=SOURCE_LAYOUTS, default="dense_frames",
                       help="native_gif requests GIF output from a provider that supports reference-image GIF edits.")
     init.add_argument("--entries", type=Path, help="JSON array: name, text, keyword, scene, motion.")
+    init.add_argument("--play-count", type=int, default=1, help="Total plays per GIF (1 by default, 0 for infinite).")
+    init.add_argument("--min-duration-ms", type=int, default=engine.DEFAULT_MIN_DURATION_MS,
+                      help="Minimum duration per play in milliseconds (2400 by default, 0 to keep source timing).")
     init.set_defaults(handler=initialize)
     for name, handler in [("generate", generate), ("accept", None), ("build", build),
                           ("approve-preview", approve), ("status", status)]:

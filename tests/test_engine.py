@@ -556,6 +556,12 @@ def test_render_keypose_motion_uses_template_to_create_16_frames(tmp_path: Path)
     assert meta["keypose_count"] == 4
     assert meta["scale_normalized"] is True
 
+    forward, info = meme_pack.render_keypose_motion(keyposes, "soul_offline", hold_result=True)
+    assert [step["pose"] for step in info["timeline"]] == [1]*4 + [2]*4 + [3]*4 + [4]*4
+    assert 0 not in info["transition_frames"]
+    assert forward[-1].tobytes() == forward[-2].tobytes()
+    assert forward[-1].tobytes() != forward[0].tobytes()
+
 
 def test_eased_frame_durations_holds_longer_than_transitions():
     meme_pack = load_module()
@@ -592,9 +598,23 @@ def test_save_gif_under_limit_honors_per_frame_durations(tmp_path: Path):
         frames.append(frame)
 
     timed_path = tmp_path / "timed.gif"
-    meme_pack.save_gif_under_limit(frames, timed_path, durations=[80, 200, 80, 200, 80, 200])
-    timed = [frame.info.get("duration", 0) for frame in ImageSequence.Iterator(Image.open(timed_path))]
-    assert len(set(timed)) > 1  # per-frame timing landed
+    delays = [80, 200, 80, 200, 80, 200]
+    full_size = meme_pack.save_gif_under_limit(
+        frames, timed_path, durations=delays, min_duration_ms=800, play_count=0
+    )
+    with Image.open(timed_path) as gif:
+        assert gif.info["loop"] == 0
+        assert [frame.info["duration"] for frame in ImageSequence.Iterator(gif)] == delays
+        gif.seek(gif.n_frames - 1)
+        last_alpha = gif.convert("RGBA").getchannel("A").tobytes()
+
+    reduced = tmp_path / "reduced.gif"
+    meme_pack.save_gif_under_limit(frames, reduced, max_bytes=full_size, durations=delays, play_count=0)
+    with Image.open(reduced) as gif:
+        assert 1 < gif.n_frames < len(frames)
+        assert sum(frame.info["duration"] for frame in ImageSequence.Iterator(gif)) == sum(delays)
+        gif.seek(gif.n_frames - 1)
+        assert gif.convert("RGBA").getchannel("A").tobytes() == last_alpha
 
     scalar_path = tmp_path / "scalar.gif"
     meme_pack.save_gif_under_limit(frames, scalar_path)  # durations=None -> scalar fallback
@@ -720,6 +740,9 @@ def test_continuity_qc_rejects_area_and_loop_jumps():
     assert report["status"] == "fail"
     assert any("area jump" in error for error in report["errors"])
     assert any("loop closure" in error for error in report["errors"])
+    forward = meme_pack.continuity_qc(frames, motion_profile="micro", cyclic=False)
+    assert any("area jump" in error for error in forward["errors"])
+    assert not any("loop closure" in error for error in forward["errors"])
 
 
 def test_continuity_qc_rejects_fake_animation_with_low_motion_energy():
