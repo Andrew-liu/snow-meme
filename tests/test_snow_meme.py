@@ -53,7 +53,7 @@ def generation_args(plan_path, **overrides):
     return argparse.Namespace(**values)
 
 
-def sheet(index=1, *, keyposes=False):
+def sheet(index=1, *, keyposes=False, forward=False):
     rows, cols, cell = (2, 2, 112) if keyposes else (2, 4, 128)
     image = Image.new("RGBA", (cols * cell, rows * cell), (255, 0, 255, 255))
     draw = ImageDraw.Draw(image)
@@ -70,7 +70,7 @@ def sheet(index=1, *, keyposes=False):
             if frame == 2:
                 draw.ellipse((x + 74, y + 18, x + 90, y + 34), fill=(170, 150, 235, 255))
         else:
-            shift = [0, 3, 6, 3, 0, -3, -6, -3][frame]
+            shift = frame * 2 if forward else [0, 3, 6, 3, 0, -3, -6, -3][frame]
             draw.rounded_rectangle((x + 30, y + 30, x + 98, y + 98), radius=18, fill=color)
             draw.ellipse((x + 44 + shift, y + 54, x + 58 + shift, y + 68), fill="white")
             draw.ellipse((x + 70 + shift, y + 54, x + 84 + shift, y + 68), fill="white")
@@ -81,7 +81,7 @@ GIF_DELAYS = [200, 80, 90, 100, 110, 120, 130, 140]
 
 
 def save_animation(target, index):
-    source = sheet(index)
+    source = sheet(index, forward=True)
     frames = [source.crop((x, y, x + 128, y + 128))
               for y in (0, 128) for x in (0, 128, 256, 384)]
     frames[0].save(target, "GIF", save_all=True, append_images=frames[1:],
@@ -352,7 +352,8 @@ def test_legacy_plan_retimes_accepted_sources_and_requires_fresh_preview(pack):
         with Image.open(Path(original["output"]) / first["named_gif"]) as prior:
             prior.seek(4)
             target_error = ImageStat.Stat(ImageChops.difference(last, prior.convert("RGB"))).mean
-            prior.seek(7)
+            assert 5 < prior.n_frames < 8
+            prior.seek(prior.n_frames - 1)
             reset_error = ImageStat.Stat(ImageChops.difference(last, prior.convert("RGB"))).mean
             assert sum(target_error) < sum(reset_error)
 

@@ -589,6 +589,33 @@ def test_eased_frame_durations_holds_longer_than_transitions():
     assert all(value >= 60 for value in durations13)
 
 
+def test_published_gifs_hold_their_result():
+    for path in (ROOT / "assets/demo").rglob("*.gif"):
+        with Image.open(path) as gif:
+            assert "loop" not in gif.info, path
+            opening = gif.convert("RGBA").tobytes()
+            assert sum(f.info["duration"] for f in ImageSequence.Iterator(gif)) >= 2400, path
+            gif.seek(gif.n_frames - 1)
+            assert gif.disposal_method == 1 and opening != gif.convert("RGBA").tobytes(), path
+
+
+def test_result_pose_survives_a_source_with_recovery_frames(tmp_path):
+    engine = load_module()
+    path = ROOT / "assets/demo/whale-maid/11-good-news.gif"
+    with Image.open(path) as gif:
+        forward = [frame.convert("RGBA") for frame in ImageSequence.Iterator(gif)]
+    # The returning hand stops near the opening pose, without repeating frame zero.
+    returning = forward + [forward[3], forward[2], forward[1]]
+    assert engine.result_frame_count(returning) == len(forward)
+    assert engine.result_frame_count(forward) == len(forward)
+    out = tmp_path / "held.gif"
+    engine.save_gif_under_limit(forward + [forward[-1]], out, durations=[200] * (len(forward) + 1))
+    with Image.open(out) as gif:
+        gif.seek(gif.n_frames - 1)
+        assert gif.n_frames == len(forward)
+        assert gif.disposal_method == 1 and gif.info["duration"] == 400
+
+
 def test_save_gif_under_limit_honors_per_frame_durations(tmp_path: Path):
     meme_pack = load_module()
     frames = []
@@ -1159,6 +1186,7 @@ def test_build_pack_uses_8_frame_motion_sheet(tmp_path: Path):
     output = tmp_path / "pack"
 
     result = meme_pack.build_pack(
+        play_count=0,
         source_dir=source,
         output_dir=output,
         entries=meme_pack.default_entries("打工仔", 24),
@@ -1189,6 +1217,7 @@ def test_build_pack_uses_16_frame_4x4_motion_sheet_when_under_limit(tmp_path: Pa
     output = tmp_path / "pack"
 
     result = meme_pack.build_pack(
+        play_count=0,
         source_dir=source,
         output_dir=output,
         entries=meme_pack.default_entries("都市丽人", 16),
@@ -1216,6 +1245,7 @@ def test_build_pack_dense_frames_registers_size_and_times_frames(tmp_path: Path)
     output = tmp_path / "pack"
 
     result = meme_pack.build_pack(
+        play_count=0,
         source_dir=source,
         output_dir=output,
         entries=meme_pack.default_entries("码农", 16),
@@ -1310,6 +1340,7 @@ def test_build_pack_dense_reads_portrait_sheet_as_4x2(tmp_path: Path):
     output = tmp_path / "pack"
 
     result = meme_pack.build_pack(
+        play_count=0,
         source_dir=source,
         output_dir=output,
         entries=meme_pack.default_entries("码农", 16),
@@ -1331,6 +1362,7 @@ def test_build_pack_keyposes_renders_16_frame_gif_and_manifest_fields(tmp_path: 
     output = tmp_path / "pack"
 
     result = meme_pack.build_pack(
+        play_count=0,
         source_dir=source,
         output_dir=output,
         entries=meme_pack.default_entries("打工仔", 24),

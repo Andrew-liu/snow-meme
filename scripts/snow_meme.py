@@ -136,6 +136,8 @@ def source_fingerprint(root: Path, plan: dict, count: int) -> str:
             raise ValueError(f"Sticker {index} is missing or stale; generate/accept it again.")
         sources.append({"index": index, "signature": record["signature"], "sha256": record["sha256"]})
     playback = {key: plan[key] for key in ("play_count", "min_duration_ms", "ending_pose", "end_frames") if key in plan}
+    if plan.get("ending_pose", "result" if plan["play_count"] else "loop") == "result":
+        playback["result_render_version"] = 2
     return digest({"sources": sources, **playback})
 
 
@@ -364,7 +366,8 @@ def build(args: argparse.Namespace) -> dict:
                 strict_qc=not args.relaxed_preview, strict_continuity_qc=not args.relaxed_preview,
                 allow_qc_warnings=args.relaxed_preview,
                 play_count=plan["play_count"], min_duration_ms=plan["min_duration_ms"],
-                hold_result=plan.get("ending_pose") == "result", end_frames=plan.get("end_frames"),
+                hold_result=(plan["ending_pose"] == "result") if "ending_pose" in plan else None,
+                end_frames=plan.get("end_frames"),
             )
         manifest = read_json(destination / "manifest.json")
         for item in manifest["items"]:

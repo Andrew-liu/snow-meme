@@ -3280,6 +3280,42 @@ def stretch_frame_durations(durations: list[int], minimum_ms: int) -> list[int]:
     return stretched
 
 
+def result_frame_count(frames: list[Image.Image]) -> int:
+    """Locate the final expressive beat when the tail visibly retraces the opening pose."""
+    if len(frames) < 3:
+        return len(frames)
+
+    def thumbnail(frame: Image.Image) -> np.ndarray:
+        # Premultiply before resizing so invisible RGB and fine palette noise do not count.
+        small = frame.convert("RGBA").convert("RGBa").resize((64, 64), Image.Resampling.BOX)
+        pixels = np.array(small, dtype=np.int16)
+        alpha = pixels[..., 3:]
+        # Compare visible colors against gray. Give silhouette changes some weight
+        # without letting small movements of a transparent outline dominate the gesture.
+        pixels[..., :3] += (255 - alpha) * 5 // 8
+        pixels[..., 3] //= 4
+        return pixels
+
+    opening = thumbnail(frames[0])
+    distances = [0.0]
+    for frame in frames[1:]:
+        current = thumbnail(frame)
+        occupied = (opening[..., 3] > 4) | (current[..., 3] > 4)
+        delta = np.abs(current - opening)
+        distances.append(float(delta[occupied].mean()) if occupied.any() else 0.0)
+
+    peak = max(distances)
+    if peak < 1.0 or distances[-1] > 0.55 * peak:
+        return len(frames)
+    # Take the last comparable accent in repeated gestures (clapping, swaying).
+    # Within that beat prefer its apex; preserve the last frame of an exact hold.
+    end = max(i for i, distance in enumerate(distances) if distance >= 0.90 * peak)
+    start = end
+    while start > 0 and distances[start - 1] >= 0.90 * peak:
+        start -= 1
+    return 1 + max(range(start, end + 1), key=lambda i: (distances[i], i))
+
+
 def save_gif_under_limit(
     frames: list[Image.Image],
     path: Path,
@@ -3308,14 +3344,24 @@ def save_gif_under_limit(
         timing = [sum(delays[start:end]) for start, end in zip(indices, ends)]
         colors = gif_colors_for_frame_count(count)
         palette_frames = [quantize_gif_frame_with_transparency(frames[i], colors) for i in indices]
+        disposal = 2
+        if play_count:
+            # Pillow merges identical trailing frames, inheriting disposal from the first
+            # frame of the hold. Assign "keep" to that surviving frame as well.
+            last = palette_frames[-1].convert("RGBA").tobytes()
+            while len(palette_frames) > 1 and palette_frames[-2].convert("RGBA").tobytes() == last:
+                palette_frames.pop()
+                hold = timing.pop()
+                timing[-1] += hold
+            disposal = [2] * (len(palette_frames) - 1) + [1] if len(palette_frames) > 1 else 1
         palette_frames[0].save(
             path,
             save_all=True,
             append_images=palette_frames[1:],
-            duration=timing,
+            duration=timing if len(timing) > 1 else timing[0],
             **loop_options,
             optimize=True,
-            disposal=2,
+            disposal=disposal,
             transparency=0,
             background=0,
         )
@@ -3462,7 +3508,7 @@ def build_pack(
     allow_source_reuse: bool = False,
     play_count: int = 1,
     min_duration_ms: int = DEFAULT_MIN_DURATION_MS,
-    hold_result: bool = False,
+    hold_result: bool | None = None,
     end_frames: dict[str, int] | None = None,
 ) -> dict:
     validate_playback(play_count, min_duration_ms)
@@ -3518,7 +3564,8 @@ def build_pack(
         available = render_frame_count if source_mode == "keyposes" else len(raw_frames)
         if end_frame is not None and not 2 <= end_frame <= available:
             raise ValueError(f"{image_path.name}: end frame must be between 2 and {available}.")
-        cyclic = not hold_result and end_frame is None
+        result_ending = play_count > 0 if hold_result is None else hold_result
+        cyclic = not result_ending and end_frame is None
         raw = raw_frames[0]
         if source_mode == "dense_frames":
             # The dense sheet sits on a flat #FF00FF chroma background; key it out of the first
@@ -3548,10 +3595,47 @@ def build_pack(
                 frame_count=render_frame_count,
                 motion_profile=motion_profile,
                 caption_reserved_height=caption_reserved_height,
-                hold_result=hold_result,
+                hold_result=bool(hold_result),
             )
-            normalized_frames = normalized_frames[:end_frame]
             animation_source = "keyposes"
+        elif source_mode == "motion_sheet" and len(raw_frames) > 1:
+            normalized_frames, normalization_meta = normalize_motion_frames(
+                raw_frames,
+                caption_reserved_height=caption_reserved_height,
+                alignment_mode=alignment_mode,
+            )
+        elif source_mode == "dense_frames":
+            if len(raw_frames) <= 1:
+                raise ValueError(
+                    f"{image_path.name}: dense_frames needs a multi-cell sheet; got {len(raw_frames)} frame(s)."
+                )
+            normalized_frames, normalization_meta = normalize_dense_frames(
+                raw_frames,
+                caption_reserved_height=caption_reserved_height,
+            )
+            placed = int(normalization_meta.get("placed_frame_count", 0))
+            if placed != len(raw_frames):
+                raise ValueError(
+                    f"{image_path.name}: {len(raw_frames) - placed} of {len(raw_frames)} dense cells were "
+                    f"blank after background removal; regenerate the sheet."
+                )
+            animation_source = "dense_frames"
+        else:
+            preview_only = True
+            if mode == "wechat" and quality_mode == "submission" and strict_qc:
+                raise ValueError("single_bounce sources are preview-only; use 2x4 motion sheets for WeChat submission.")
+            base = contain(raw, WECHAT_SPEC["main"]["size"], margin=22)
+            frames = animated_frames(base, entry.text, font_path)
+            animation_source = "single_bounce"
+
+        if preview_only:
+            if result_ending and end_frame is None:
+                end_frame = result_frame_count(frames)
+            frames = frames[:end_frame]
+        else:
+            if result_ending and end_frame is None:
+                end_frame = result_frame_count(normalized_frames)
+            normalized_frames = normalized_frames[:end_frame]
             continuity_report = continuity_qc(
                 normalized_frames,
                 quality_mode,
@@ -3569,69 +3653,6 @@ def build_pack(
                 warnings = "; ".join(str(warning) for warning in continuity_report["warnings"])
                 raise ValueError(f"{image_path.name} has continuity warnings: {warnings}")
             frames = caption_source_frames(normalized_frames, entry.text, font_path)
-        elif source_mode == "motion_sheet" and len(raw_frames) > 1:
-            normalized_frames, normalization_meta = normalize_motion_frames(
-                raw_frames,
-                caption_reserved_height=caption_reserved_height,
-                alignment_mode=alignment_mode,
-            )
-            normalized_frames = normalized_frames[:end_frame]
-            continuity_report = continuity_qc(
-                normalized_frames,
-                quality_mode,
-                motion_profile,
-                motion_template,
-                strict=strict_continuity_qc,
-                cyclic=cyclic,
-                caption_reserved_height=caption_reserved_height,
-            )
-            if continuity_report["status"] == "fail" and strict_continuity_qc:
-                errors = "; ".join(str(error) for error in continuity_report["errors"])
-                raise ValueError(f"{image_path.name} failed continuity QC: {errors}")
-            if continuity_report["status"] == "warning" and strict_continuity_qc and not allow_qc_warnings:
-                warnings = "; ".join(str(warning) for warning in continuity_report["warnings"])
-                raise ValueError(f"{image_path.name} has continuity warnings: {warnings}")
-            frames = caption_source_frames(normalized_frames, entry.text, font_path)
-        elif source_mode == "dense_frames":
-            if len(raw_frames) <= 1:
-                raise ValueError(
-                    f"{image_path.name}: dense_frames needs a multi-cell sheet; got {len(raw_frames)} frame(s)."
-                )
-            normalized_frames, normalization_meta = normalize_dense_frames(
-                raw_frames,
-                caption_reserved_height=caption_reserved_height,
-            )
-            placed = int(normalization_meta.get("placed_frame_count", 0))
-            if placed != len(raw_frames):
-                raise ValueError(
-                    f"{image_path.name}: {len(raw_frames) - placed} of {len(raw_frames)} dense cells were "
-                    f"blank after background removal; regenerate the sheet."
-                )
-            animation_source = "dense_frames"
-            normalized_frames = normalized_frames[:end_frame]
-            continuity_report = continuity_qc(
-                normalized_frames,
-                quality_mode,
-                motion_profile,
-                motion_template,
-                strict=strict_continuity_qc,
-                cyclic=cyclic,
-                caption_reserved_height=caption_reserved_height,
-            )
-            if continuity_report["status"] == "fail" and strict_continuity_qc:
-                errors = "; ".join(str(error) for error in continuity_report["errors"])
-                raise ValueError(f"{image_path.name} failed continuity QC: {errors}")
-            if continuity_report["status"] == "warning" and strict_continuity_qc and not allow_qc_warnings:
-                warnings = "; ".join(str(warning) for warning in continuity_report["warnings"])
-                raise ValueError(f"{image_path.name} has continuity warnings: {warnings}")
-            frames = caption_source_frames(normalized_frames, entry.text, font_path)
-        else:
-            preview_only = True
-            if mode == "wechat" and quality_mode == "submission" and strict_qc:
-                raise ValueError("single_bounce sources are preview-only; use 2x4 motion sheets for WeChat submission.")
-            base = contain(raw, WECHAT_SPEC["main"]["size"], margin=22)
-            frames = animated_frames(base, entry.text, font_path)
-            animation_source = "single_bounce"
 
         named_slug = ensure_unique_name(entry.name, used_names)
         named_gif = named_dir / f"{named_slug}.gif"
